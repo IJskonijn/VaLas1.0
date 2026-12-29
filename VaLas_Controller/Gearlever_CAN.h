@@ -13,6 +13,9 @@ class Gearlever_CAN : public Gearlever {
 		virtual void CompleteShiftRequest();
 		
 	private:
+		esp_err_t startCan();
 		void readCanBus();
+		void recoverCanBus();
+		bool isShiftButton(int value);
 };
 #endif

@@ -64,8 +64,8 @@ Shifterpositie: 24
 */
 
 #include <Arduino.h>
-#include <SPI.h>
-#include <mcp_can.h>
+#include <driver/can.h>
+#include <soc/can_struct.h>
 #include "Gearlever_CAN.h"
 #include "TaskStructs.h"
 #include "Gearlever_Modded.h"
@@ -77,12 +77,12 @@ VaLas_Controller::ShiftRequest* currentShiftRequestCanValue;
 Gearlever_Modded* pedalShiftGearLeverInterface;
 bool usePedalShifters = false;
 
-long unsigned int rxId;
-unsigned char len = 0;
-unsigned char rxBuf[8];
-char msgString[128];   
+const uint32_t leverCanId = 0x230;
+const uint32_t rxQueueLength = 32;
+const unsigned long staleQueueMs = 500;
 
-MCP_CAN CAN(spiCso);
+bool canInstalled = false;
+unsigned long lastCanReadMs = 0;
 
 Gearlever_CAN::Gearlever_CAN(bool* usePedalShiftersPtr)
 {
@@ -95,14 +95,46 @@ Gearlever_CAN::Gearlever_CAN(bool* usePedalShiftersPtr)
     pedalShiftGearLeverInterface = new Gearlever_Modded();
   }
 
-  // Initialize MCP2515 running at 8MHz with a baudrate of 500kb/s and the masks and filters disabled.
-  if(CAN.begin(MCP_ANY, CAN_500KBPS, MCP_8MHZ) == CAN_OK)
-    Serial.println("MCP2515 Initialized Successfully!");
+  // In normal mode the ESP32 sends acks to received data, in listen-only mode it never drives the bus.
+  const can_mode_t canMode = canListenOnly ? CAN_MODE_LISTEN_ONLY : CAN_MODE_NORMAL;
+  can_general_config_t generalConfig = CAN_GENERAL_CONFIG_DEFAULT((gpio_num_t)canTxPin, (gpio_num_t)canRxPin, canMode);
+  generalConfig.tx_queue_len = 0; // This controller never sends frames
+  generalConfig.rx_queue_len = rxQueueLength;
+
+  can_timing_config_t timingConfig = CAN_TIMING_CONFIG_500KBITS();
+
+  // Only queue frames with the shifter ID. In single filter mode a standard ID sits in bits 31-21;
+  // mask bits set to 1 are ignored. Other frames are still acknowledged.
+  can_filter_config_t filterConfig;
+  filterConfig.acceptance_code = leverCanId << 21;
+  filterConfig.acceptance_mask = ~((uint32_t)CAN_STD_ID_MASK << 21);
+  filterConfig.single_filter = true;
+
+  esp_err_t result = can_driver_install(&generalConfig, &timingConfig, &filterConfig);
+  if (result == ESP_OK)
+  {
+    canInstalled = true;
+    // Keeps the bus input recessive when no module is connected
+    gpio_pullup_en((gpio_num_t)canRxPin);
+    result = startCan();
+  }
+
+  if (result == ESP_OK)
+    Serial.println(canListenOnly ? "CAN controller Initialized Successfully (listen-only)!" : "CAN controller Initialized Successfully!");
   else
-    Serial.println("Error Initializing MCP2515...");
-  
-  // Set operation mode to normal so the MCP2515 sends acks to received data.
-  CAN.setMode(MCP_NORMAL);
+    Serial.println("Error Initializing CAN controller: " + String(esp_err_to_name(result)));
+}
+
+// Only call this while the driver is stopped.
+esp_err_t Gearlever_CAN::startCan()
+{
+  // The ESP32 can still send dominant error flags in listen-only mode (chip erratum), and this core has no
+  // fix for it. An error counter of 128 makes the controller error passive, so it never drives the bus.
+  // The counter is frozen in listen-only mode. Later ESP-IDF versions do the same.
+  if (canListenOnly)
+    CAN.rx_error_counter_reg.byte = 128;
+
+  return can_start();
 }
 
 void Gearlever_CAN::ReadGearLever(void * parameter)
@@ -185,22 +217,61 @@ void Gearlever_CAN::CompleteShiftRequest()
 
 void Gearlever_CAN::readCanBus()
 {
-  // Do the actual CAN Bus reading here
+  if (!canInstalled)
+    return;
 
-  if (CAN.checkReceive() == CAN_MSGAVAIL)
+  recoverCanBus();
+
+  // Nobody read the queue for a while (gear lever override), so drop the old lever and +/- frames
+  unsigned long now = millis();
+  if (now - lastCanReadMs > staleQueueMs)
+    can_clear_receive_queue();
+  lastCanReadMs = now;
+
+  // Several frames can arrive between two calls. Use the newest one, but stop where a +/- press
+  // starts or ends, so a short press isn't skipped. The remaining frames are read in the next call.
+  const int previousValue = canValue;
+  bool received = false;
+  can_message_t message;
+
+  while (can_receive(&message, 0) == ESP_OK)
   {
-    CAN.readMsgBuf(&rxId, &len, rxBuf);
+    if (message.identifier != leverCanId || message.data_length_code < 1 ||
+        (message.flags & (CAN_MSG_FLAG_EXTD | CAN_MSG_FLAG_RTR)))
+      continue;
 
-    // for(byte i = 0; i<len; i++){
-    //   sprintf(msgString, " 0x%.2X", rxBuf[i]);
-    //   Serial.println(msgString);
-    // }
+    canValue = message.data[0]; // Offset 4 bevat shifterpositie
+    received = true;
 
-    if (rxId == 0x230) // This is our shifter message
-    {
-      canValue = (int)rxBuf[0]; // Offset 4 bevat shifterpositie
-      Serial.println("Buff length: " + String(len));
-      Serial.println("Shifterpositie: " + String(canValue));
-    }
+    if (canValue != previousValue && (isShiftButton(canValue) || isShiftButton(previousValue)))
+      break;
+  }
+
+  if (received)
+    Serial.println("Shifterpositie: " + String(canValue));
+}
+
+bool Gearlever_CAN::isShiftButton(int value)
+{
+  return value == 9 || value == 137 || value == 10 || value == 138;
+}
+
+// The MCP2515 recovered from bus-off by itself, the ESP32 driver has to be told to.
+void Gearlever_CAN::recoverCanBus()
+{
+  can_status_info_t status;
+  if (can_get_status_info(&status) != ESP_OK)
+    return;
+
+  if (status.state == CAN_STATE_BUS_OFF)
+  {
+    Serial.println("CAN bus-off, starting recovery");
+    can_initiate_recovery();
+  }
+  else if (status.state == CAN_STATE_STOPPED)
+  {
+    // Recovery ends in the stopped state
+    if (startCan() == ESP_OK)
+      Serial.println("CAN controller restarted");
   }
 }

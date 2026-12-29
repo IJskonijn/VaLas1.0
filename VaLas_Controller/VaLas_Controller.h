@@ -13,13 +13,16 @@
 
 // https://lastminuteengineers.com/esp32-pinout-reference/
 
-/// Canbus/SPI pins
-#define canInt 2
+/// Canbus pins, SN65HVD230 transceiver on the former MCP2515 header.
+// The module has its own 3.3V and GND supply. Header SI (GPIO23) and SCK (GPIO18) are unused.
+// The transceiver's RX (R) is an output and its TX (D) is an input, so TX and RX are not crossed.
+#define canRxPin 5           // Header CS, from module RX (R)
+#define canTxPin 19          // Header SO, to module TX (D)
 
-#define spiClk 18
-#define spiMiso 19
-#define spiMosi 23
-#define spiCso 5
+// false: acknowledge received frames, like the MCP2515 did. Needed when nothing else on the bus
+//        acknowledges the gear lever, such as with the bench simulator.
+// true:  only listen and never drive the bus.
+#define canListenOnly false
 
 #define upShiftPin 16
 #define downShiftPin 17
